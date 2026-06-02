@@ -3,7 +3,7 @@ import { Strategy as LocalStrategy } from "passport-local";
 import { Express } from "express";
 import session from "express-session";
 import pgSession from "connect-pg-simple";
-import { scrypt, randomBytes, timingSafeEqual } from "crypto";
+import { scrypt, randomBytes, timingSafeEqual, createHash } from "crypto";
 import { promisify } from "util";
 import rateLimit from "express-rate-limit";
 import { storage } from "./storage";
@@ -14,6 +14,7 @@ import { trackSignup } from "./facebook-conversion-api";
 import {
   generateVerificationToken,
   getVerificationExpiry,
+  hashVerificationToken,
   sendVerificationEmail,
   sendVerificationReminderEmail,
 } from "./email-verification";
@@ -26,6 +27,19 @@ declare global {
 }
 
 const scryptAsync = promisify(scrypt);
+
+// H-006: Constant-time comparison for secret tokens (admin setup token, etc.).
+// Avoids leaking how many leading characters match via early-exit `!==` comparison.
+function safeStringEqual(a: unknown, b: unknown): boolean {
+  if (typeof a !== "string" || typeof b !== "string") return false;
+  const ab = Buffer.from(a);
+  const bb = Buffer.from(b);
+  // timingSafeEqual requires equal-length buffers; hash both to a fixed length first so the
+  // length itself is not revealed through a fast-path return.
+  const ah = createHash("sha256").update(ab).digest();
+  const bh = createHash("sha256").update(bb).digest();
+  return timingSafeEqual(ah, bh);
+}
 
 // H-041: Constant-time dummy hash for use when no user record exists.
 // Ensures the login response time is indistinguishable whether or not an email is registered.
@@ -79,6 +93,17 @@ export function setupAuth(app: Express) {
     windowMs: 60 * 60 * 1000, // 1 hour
     max: 3, // Max 3 verification emails per hour
     message: { message: 'Too many verification requests. Please try again later.' },
+    standardHeaders: true,
+    legacyHeaders: false,
+  });
+
+  // H-015: Throttle the verify-email GET endpoint to make token brute-forcing infeasible.
+  // Tokens are high-entropy, but an unthrottled GET still invites enumeration attempts.
+  // Kept generous enough that a legitimate single click is never blocked.
+  const verifyTokenLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000, // 15 minutes
+    max: 20, // 20 verification attempts per IP per 15 minutes
+    message: 'Too many verification attempts. Please try again later.',
     standardHeaders: true,
     legacyHeaders: false,
   });
@@ -241,14 +266,29 @@ export function setupAuth(app: Express) {
       }
 
       const hashedPassword = await hashPassword(password);
-      const user = await storage.createUser({
-        email,
-        name,
-        password: hashedPassword,
-        emailVerificationToken: verificationToken,
-        emailVerificationExpiry: verificationExpiry,
-        isVerified: SKIP_EMAIL_VERIFICATION, // Only auto-verify if explicitly allowed
-      });
+      let user;
+      try {
+        user = await storage.createUser({
+          email,
+          name,
+          password: hashedPassword,
+          // H-016: Store the hash; the raw `verificationToken` is used only in the emailed URL below.
+          emailVerificationToken: verificationToken ? hashVerificationToken(verificationToken) : null,
+          emailVerificationExpiry: verificationExpiry,
+          isVerified: SKIP_EMAIL_VERIFICATION, // Only auto-verify if explicitly allowed
+        });
+      } catch (err: any) {
+        // H-009: The check-above is best-effort; the email UNIQUE constraint is the real guard.
+        // Two concurrent registrations can both pass the check, so we must handle the race here.
+        // Postgres unique_violation = '23505'. Return the same generic 400 as the pre-check.
+        if (err?.code === '23505') {
+          return res.status(400).json({
+            success: false,
+            message: "Email already registered - try logging in instead",
+          });
+        }
+        throw err;
+      }
 
       // ✨ SET PERSONA if provided at signup
       if (persona && ['family', 'investor', 'professional', 'retiree', 'first_home_buyer'].includes(persona)) {
@@ -340,38 +380,33 @@ export function setupAuth(app: Express) {
           code: 'INVALID_CREDENTIALS',
         });
       }
-      req.login(user, (err) => {
-        if (err) {
-          return res.status(500).json({ 
+      // H-008: Regenerate the session ID FIRST (while still anonymous), then establish the
+      // authenticated session on the fresh ID. This prevents session fixation: any session
+      // identifier an attacker may have planted before login is discarded before it ever
+      // carries an authenticated principal. The previous code logged in onto the pre-auth
+      // session and only then regenerated, leaving a redundant authenticated write on the old ID.
+      req.session.regenerate((regenErr) => {
+        if (regenErr) {
+          return res.status(500).json({
             success: false,
-            message: "Login failed" 
+            message: "Login failed"
           });
         }
-        // Regenerate session ID to prevent session fixation attacks
-        req.session.regenerate((err) => {
-          if (err) {
-            return res.status(500).json({ 
+        req.login(user, (loginErr) => {
+          if (loginErr) {
+            return res.status(500).json({
               success: false,
-              message: "Login failed" 
+              message: "Login failed"
             });
           }
-          // Re-establish user session after regeneration
-          req.login(user, (err) => {
-            if (err) {
-              return res.status(500).json({ 
-                success: false,
-                message: "Login failed" 
-              });
+          res.json({
+            success: true,
+            user: {
+              id: user.id,
+              email: user.email,
+              name: user.name,
+              isAdmin: user.isAdmin || false
             }
-            res.json({ 
-              success: true, 
-              user: { 
-                id: user.id, 
-                email: user.email, 
-                name: user.name,
-                isAdmin: user.isAdmin || false
-              } 
-            });
           });
         });
       });
@@ -380,14 +415,21 @@ export function setupAuth(app: Express) {
 
   // Logout endpoint
   app.post("/api/auth/logout", (req, res, next) => {
+    // H-014: Fully tear down the session server-side, not just req.logout() (which only clears
+    // req.user but leaves the session record in the store). Destroy the session row and clear
+    // the cookie so a captured session ID cannot be replayed after logout.
     req.logout((err) => {
       if (err) return next(err);
-      res.json({ success: true });
+      req.session.destroy((destroyErr) => {
+        if (destroyErr) return next(destroyErr);
+        res.clearCookie('connect.sid');
+        res.json({ success: true });
+      });
     });
   });
 
   // ✅ Email Verification Endpoint
-  app.get("/api/auth/verify-email/:token", async (req, res) => {
+  app.get("/api/auth/verify-email/:token", verifyTokenLimiter, async (req, res) => {
     try {
       const { token } = req.params;
 
@@ -490,9 +532,9 @@ export function setupAuth(app: Express) {
       const verificationToken = generateVerificationToken();
       const verificationExpiry = getVerificationExpiry();
 
-      // Update user with new token
+      // Update user with new token — H-016: store the hash, email the raw token below.
       await storage.updateUser(user.id, {
-        emailVerificationToken: verificationToken,
+        emailVerificationToken: hashVerificationToken(verificationToken),
         emailVerificationExpiry: verificationExpiry,
       });
 
@@ -566,7 +608,8 @@ export function setupAuth(app: Express) {
       // H-006: Require ADMIN_SETUP_TOKEN header to prevent unauthorized admin creation
       const setupToken = req.headers['x-admin-setup-token'];
       const configuredToken = process.env.ADMIN_SETUP_TOKEN;
-      if (!configuredToken || setupToken !== configuredToken) {
+      // H-006: Constant-time comparison to prevent a timing oracle on the setup token.
+      if (!configuredToken || !safeStringEqual(setupToken, configuredToken)) {
         return res.status(403).json({ message: "Setup not permitted" });
       }
 

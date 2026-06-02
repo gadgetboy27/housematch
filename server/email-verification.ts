@@ -1,4 +1,4 @@
-import { randomBytes } from 'crypto';
+import { randomBytes, createHash } from 'crypto';
 import { sendGmailEmail, isGmailConfigured, gmailConfig } from './services/gmail-transport';
 
 // Check Gmail configuration
@@ -15,6 +15,15 @@ export interface EmailVerificationParams {
 
 export function generateVerificationToken(): string {
   return randomBytes(32).toString('hex');
+}
+
+// H-016: Email verification tokens are stored as a SHA-256 hash, never in plaintext — same
+// rationale as password reset tokens. The raw token (256 bits of entropy) only lives in the
+// emailed link; a DB read cannot recover a usable token. No salt needed given the entropy.
+// This is the single source of truth: both the write side (auth.ts) and the lookup
+// (storage.getUserByVerificationToken) must hash through this function.
+export function hashVerificationToken(token: string): string {
+  return createHash('sha256').update(token).digest('hex');
 }
 
 export function getVerificationExpiry(): Date {
