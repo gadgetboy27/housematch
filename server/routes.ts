@@ -92,7 +92,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   // root is read-only, so fall back to /tmp which is always writable.
   const path = await import('path');
   const fs = await import('fs/promises');
-  const isReadOnlyRoot = !process.env.WRITABLE_ROOT && process.env.AWS_LAMBDA_FUNCTION_NAME !== undefined || process.env.VERCEL === '1';
+  const isReadOnlyRoot = !process.env.WRITABLE_ROOT && process.env.AWS_LAMBDA_FUNCTION_NAME !== undefined;
   const pdfsDir = isReadOnlyRoot
     ? '/tmp/generated_pdfs'
     : path.join(process.cwd(), 'generated_pdfs');
