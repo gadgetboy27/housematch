@@ -1,7 +1,14 @@
 import { type User, type InsertUser, type Property, type InsertProperty, type UserSwipe, type InsertUserSwipe, type UserSavedProperty, type InsertUserSavedProperty, type PropertyShare, type InsertPropertyShare, type UserPreferences, type InsertUserPreferences, type PurchaseOrder, type InsertPurchaseOrder, type PropertyReport, type InsertPropertyReport, type ReportPackage, type InsertReportPackage, type ServiceProvider, type InsertServiceProvider, type PricingPlan, type InsertPricingPlan, type Offer, type InsertOffer, type DraftDocument, type InsertDraftDocument, type LawyerReview, type InsertLawyerReview, type Transaction, type InsertTransaction, type StripeEvent, type InsertStripeEvent, type ServiceOrder, type InsertServiceOrder, type ServiceInquiry, type InsertServiceInquiry, type PropertyEvent, type InsertPropertyEvent, type EngagementEvent, type InsertEngagementEvent, type OperatingCost, type InsertOperatingCost, type DailyMetrics, type InsertDailyMetrics, type PropertyOffer, type InsertPropertyOffer, type OfferBuyerDetails, type InsertOfferBuyerDetails, type OfferCondition, type InsertOfferCondition, type OfferChattel, type InsertOfferChattel, type StandardChattel, type OfferActivity, type InsertOfferActivity, type OfferMessage, type InsertOfferMessage, type SentryError, type InsertSentryError, type ErrorAnalysis, type InsertErrorAnalysis, type ErrorFix, type InsertErrorFix, type EarlyBirdPromotion, type InsertEarlyBirdPromotion, type EarlyBirdUsage, type InsertEarlyBirdUsage, users, properties, userSwipes, userSavedProperties, propertyShares, userPreferences, purchaseOrders, propertyReports, reportPackages, serviceProviders, passwordResetTokens, pricingPlans, offers, draftDocuments, lawyerReviews, transactions, stripeEvents, serviceOrders, serviceInquiries, propertyEvents, engagementEvents, operatingCosts, dailyMetrics, propertyOffers, offerBuyerDetails, offerConditions, offerChattels, standardChattels, offerActivities, offerMessages, sentryErrors, errorAnalysis, errorFixes, earlyBirdPromotion, earlyBirdUsage, servicePartners, partnerUsers, partnerUpdates, serviceReviews, serviceInsights } from "@shared/schema";
-import { randomUUID } from "crypto";
+import { randomUUID, createHash } from "crypto";
 import { db } from "./db";
 import { eq, and, sql } from "drizzle-orm";
+import { hashVerificationToken } from "./email-verification";
+
+// H-013: Hash password reset tokens before they touch the database. The raw token is
+// high-entropy random bytes, so a plain SHA-256 (no salt) is sufficient and keeps lookups O(1).
+function hashResetToken(token: string): string {
+  return createHash("sha256").update(token).digest("hex");
+}
 
 export interface IStorage {
   // Users
@@ -600,7 +607,8 @@ export class DatabaseStorage implements IStorage {
   }
 
   async getUserByVerificationToken(token: string): Promise<User | undefined> {
-    const [user] = await db.select().from(users).where(eq(users.emailVerificationToken, token));
+    // H-016: Stored tokens are SHA-256 hashes; hash the incoming raw token before lookup.
+    const [user] = await db.select().from(users).where(eq(users.emailVerificationToken, hashVerificationToken(token)));
     return user || undefined;
   }
 
@@ -905,10 +913,13 @@ export class DatabaseStorage implements IStorage {
   }
 
   // Password Reset Methods
+  // H-013: Reset tokens are stored as a SHA-256 hash, never in plaintext. The raw token
+  // (32 bytes of entropy) only ever lives in the email link; a DB compromise yields hashes
+  // that cannot be used to reset a password. No salt is needed given the high token entropy.
   async createPasswordResetToken(userId: string, token: string, expiresAt: Date): Promise<void> {
     await db.insert(passwordResetTokens).values({
       userId,
-      token,
+      token: hashResetToken(token),
       expiresAt,
       used: false,
     });
@@ -919,7 +930,7 @@ export class DatabaseStorage implements IStorage {
       .from(passwordResetTokens)
       .where(
         and(
-          eq(passwordResetTokens.token, token),
+          eq(passwordResetTokens.token, hashResetToken(token)),
           eq(passwordResetTokens.used, false)
         )
       );
@@ -937,7 +948,7 @@ export class DatabaseStorage implements IStorage {
   async markTokenAsUsed(token: string): Promise<void> {
     await db.update(passwordResetTokens)
       .set({ used: true })
-      .where(eq(passwordResetTokens.token, token));
+      .where(eq(passwordResetTokens.token, hashResetToken(token)));
   }
 
   async updateUserPassword(userId: string, hashedPassword: string): Promise<void> {
